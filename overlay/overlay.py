@@ -73,13 +73,18 @@ async def handler(ws):
 
 
 def run_server():
-    import websockets
+    try:
+        import websockets
 
-    async def main():
-        async with websockets.serve(handler, HOST, PORT):
-            await asyncio.Future()
+        async def main():
+            async with websockets.serve(handler, HOST, PORT):
+                print(f"[Fluid] SERVIDOR NO AR em ws://{HOST}:{PORT}")
+                await asyncio.Future()
 
-    asyncio.run(main())
+        asyncio.run(main())
+    except Exception as e:
+        print(f"[Fluid] ERRO ao subir o servidor: {e!r}")
+        print("        (porta ocupada? rode: pip install -r requirements.txt)")
 
 
 # ---------- janela do Roblox ----------
