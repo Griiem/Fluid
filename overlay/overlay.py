@@ -15,6 +15,7 @@ import ctypes
 import json
 import sys
 import threading
+import time
 import tkinter as tk
 from ctypes import wintypes
 
@@ -52,7 +53,7 @@ WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = 0x80000, 0x20, 0x80
 
 TEST = "--test" in sys.argv
 
-state = {"frame": None, "count": 0}
+state = {"frame": None, "count": 0, "seq": 0, "t": 0.0}
 lock = threading.Lock()
 
 
@@ -68,6 +69,8 @@ async def handler(ws):
             with lock:
                 state["frame"] = data
                 state["count"] += 1
+                state["seq"] += 1
+                state["t"] = time.monotonic()
     finally:
         print("[Fluid] Lua desconectado")
 
@@ -77,7 +80,7 @@ def run_server():
         import websockets
 
         async def main():
-            async with websockets.serve(handler, HOST, PORT):
+            async with websockets.serve(handler, HOST, PORT, origins=[None]):
                 print(f"[Fluid] SERVIDOR NO AR em ws://{HOST}:{PORT}")
                 await asyncio.Future()
 
@@ -124,6 +127,10 @@ class Overlay:
         self.apply_affinity(verbose=True)
         self.geo = None
         self.tick_count = 0
+        # objetos do canvas reaproveitados (sem apagar/recriar a cada quadro)
+        self.rects, self.texts, self.fov_id = [], [], None
+        self.drawn = False
+        self.last_key = None
 
     def apply_affinity(self, verbose=False):
         """Aplica e le de volta: so imprime OK se o Windows realmente guardou o valor."""
@@ -151,33 +158,76 @@ class Overlay:
             self.geo = geo
         return rect
 
-    def draw(self, rect):
+    def hide_all(self):
         c = self.canvas
-        c.delete("all")
+        for i in self.rects + self.texts + ([self.fov_id] if self.fov_id else []):
+            c.itemconfigure(i, state="hidden")
+        self.drawn = False
+        self.last_key = None
+
+    def draw(self, rect):
         if not rect or not rect[4]:  # so desenha com o Roblox em foco
+            if self.drawn:
+                self.hide_all()
             return
         _, _, w, h, _ = rect
         if TEST:
             frame = {"vw": w, "vh": h, "fov": {"x": w // 2, "y": h // 2, "r": 120},
                      "p": [{"n": "TESTE", "x": w // 2, "y": 150, "w": 60, "h": 120, "d": 42}]}
+            seq = 0
         else:
             with lock:
-                frame = state["frame"]
-        if not isinstance(frame, dict) or not frame.get("vw") or not frame.get("vh"):
+                frame, seq, t = state["frame"], state["seq"], state["t"]
+            if time.monotonic() - t > 0.3:  # Lua parou de mandar: nao deixa desenho congelado
+                if self.drawn:
+                    self.hide_all()
+                return
+        if not isinstance(frame, dict):
             return
-        sx, sy = w / frame["vw"], h / frame["vh"]
+        key = (seq, w, h)
+        if key == self.last_key:  # nada novo desde o ultimo desenho
+            return
+        try:
+            sx, sy = w / float(frame["vw"]), h / float(frame["vh"])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return
+        self.last_key = key
+        c = self.canvas
 
         fov = frame.get("fov")
-        if fov:
-            cx, cy, r = fov["x"] * sx, fov["y"] * sy, fov["r"] * sx
-            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#ffffff", width=1)
+        try:
+            if isinstance(fov, dict):
+                cx, cy, r = float(fov["x"]) * sx, float(fov["y"]) * sy, float(fov["r"]) * sx
+                if self.fov_id is None:
+                    self.fov_id = c.create_oval(0, 0, 0, 0, outline="#ffffff", width=1)
+                c.coords(self.fov_id, cx - r, cy - r, cx + r, cy + r)
+                c.itemconfigure(self.fov_id, state="normal")
+            elif self.fov_id is not None:
+                c.itemconfigure(self.fov_id, state="hidden")
+        except (KeyError, TypeError, ValueError):
+            pass
 
-        for p in frame.get("p", []):
-            x, y, bw, bh = p["x"] * sx, p["y"] * sy, p["w"] * sx, p["h"] * sy
-            c.create_rectangle(x - bw / 2, y, x + bw / 2, y + bh, outline="#ff3b3b", width=2)
-            label = p["n"] + (f" [{p['d']}m]" if p["d"] >= 0 else "")
-            if label.strip():
-                c.create_text(x, y - 8, text=label, fill="#ffffff", font=("Segoe UI", 9, "bold"))
+        players = frame.get("p")
+        n = 0
+        for p in (players if isinstance(players, list) else [])[:64]:
+            try:
+                x, y = float(p["x"]) * sx, float(p["y"]) * sy
+                bw, bh = float(p["w"]) * sx, float(p["h"]) * sy
+                label = str(p.get("n", "")) + (f" [{int(p['d'])}m]" if int(p.get("d", -1)) >= 0 else "")
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            while len(self.rects) <= n:
+                self.rects.append(c.create_rectangle(0, 0, 0, 0, outline="#ff3b3b", width=2, state="hidden"))
+                self.texts.append(c.create_text(0, 0, fill="#ffffff", font=("Segoe UI", 9, "bold"), state="hidden"))
+            c.coords(self.rects[n], x - bw / 2, y, x + bw / 2, y + bh)
+            c.itemconfigure(self.rects[n], state="normal")
+            c.coords(self.texts[n], x, y - 8)
+            c.itemconfigure(self.texts[n], text=label, state="normal" if label.strip() else "hidden")
+            n += 1
+        for i in range(n, len(self.rects)):
+            c.itemconfigure(self.rects[i], state="hidden")
+            c.itemconfigure(self.texts[i], state="hidden")
+        self.drawn = True
 
     def loop(self):
         self.tick_count += 1
