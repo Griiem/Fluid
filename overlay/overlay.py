@@ -19,7 +19,30 @@ import tkinter as tk
 from ctypes import wintypes
 
 user32 = ctypes.windll.user32
-user32.SetProcessDPIAware()  # coordenadas em pixels reais
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor: pixels reais
+except Exception:
+    user32.SetProcessDPIAware()
+
+# declarar tipos evita truncar ponteiros em Python 64-bit
+HWND = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = HWND
+user32.GetClientRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [HWND, ctypes.POINTER(wintypes.POINT)]
+user32.GetForegroundWindow.restype = HWND
+user32.GetAncestor.argtypes = [HWND, wintypes.UINT]
+user32.GetAncestor.restype = HWND
+user32.SetWindowDisplayAffinity.argtypes = [HWND, wintypes.DWORD]
+user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+user32.GetWindowDisplayAffinity.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+user32.GetWindowLongPtrW.argtypes = [HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+GA_ROOT = 2
 
 HOST, PORT = "127.0.0.1", 8765
 KEY = "#010101"  # cor que vira transparente
@@ -29,19 +52,24 @@ WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = 0x80000, 0x20, 0x80
 
 TEST = "--test" in sys.argv
 
-state = {"frame": None}
+state = {"frame": None, "count": 0}
 lock = threading.Lock()
 
 
 # ---------- servidor WebSocket (recebe do Lua) ----------
 async def handler(ws):
-    async for msg in ws:
-        try:
-            data = json.loads(msg)
-        except ValueError:
-            continue
-        with lock:
-            state["frame"] = data
+    print("[Fluid] Lua CONECTADO")
+    try:
+        async for msg in ws:
+            try:
+                data = json.loads(msg)
+            except ValueError:
+                continue
+            with lock:
+                state["frame"] = data
+                state["count"] += 1
+    finally:
+        print("[Fluid] Lua desconectado")
 
 
 def run_server():
@@ -79,19 +107,31 @@ class Overlay:
         r.configure(bg=KEY)
         self.canvas = tk.Canvas(r, bg=KEY, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        r.title("FluidOverlay")
         r.geometry("800x600+50+50")
-        r.update_idletasks()
-        self.hwnd = user32.GetParent(r.winfo_id()) or r.winfo_id()
-        # click-through + fora da barra de tarefas
-        ex = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongW(
+        r.update()
+        # janela de nivel superior (winfo_id e uma filha; a afinidade so vale na raiz)
+        self.hwnd = user32.GetAncestor(r.winfo_id(), GA_ROOT) or r.winfo_id()
+        ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongPtrW(
             self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
         )
-        # o pulo do gato: invisivel pra qualquer captura
-        ok = user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
-        print("Excluido da captura:", "OK" if ok else "FALHOU (Windows antigo?)")
+        self.apply_affinity(verbose=True)
         self.geo = None
         self.tick_count = 0
+
+    def apply_affinity(self, verbose=False):
+        """Aplica e le de volta: so imprime OK se o Windows realmente guardou o valor."""
+        user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
+        got = wintypes.DWORD(0)
+        user32.GetWindowDisplayAffinity(self.hwnd, ctypes.byref(got))
+        ok = got.value == WDA_EXCLUDEFROMCAPTURE
+        if verbose:
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(self.hwnd, buf, 256)
+            print(f"hwnd=0x{int(self.hwnd):X} classe={buf.value} afinidade=0x{got.value:X}")
+            print("Excluido da captura:", "CONFIRMADO" if ok else "NAO APLICOU (Windows < 10 2004?)")
+        return ok
 
     def sync_window(self):
         rect = roblox_rect()
@@ -118,7 +158,7 @@ class Overlay:
         else:
             with lock:
                 frame = state["frame"]
-        if not frame:
+        if not isinstance(frame, dict) or not frame.get("vw") or not frame.get("vh"):
             return
         sx, sy = w / frame["vw"], h / frame["vh"]
 
@@ -135,8 +175,16 @@ class Overlay:
                 c.create_text(x, y - 8, text=label, fill="#ffffff", font=("Segoe UI", 9, "bold"))
 
     def loop(self):
+        self.tick_count += 1
+        if self.tick_count % 120 == 0:
+            self.apply_affinity()
+        if not TEST and self.tick_count % 240 == 0:  # ~4s
+            with lock:
+                n, state["count"] = state["count"], 0
+            alvo = "Roblox ENCONTRADO" if roblox_rect() else "janela 'Roblox' NAO encontrada"
+            print(f"[Fluid] quadros recebidos em ~4s: {n} | {alvo}")
         self.draw(self.sync_window())
-        self.root.after(8, self.loop)  # ~120 Hz de tentativa
+        self.root.after(16, self.loop)  # ~60 Hz, igual ao envio do Lua
 
     def run(self):
         self.loop()
