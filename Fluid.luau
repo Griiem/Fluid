@@ -3,7 +3,7 @@
     Coleta posicao dos jogadores + FOV e manda pro overlay externo (Python).
     Nada e desenhado dentro do Roblox, entao o OBS nao ve nada.
 
-    Uso: loadstring(game:HttpGet("https://raw.githubusercontent.com/SEU_USUARIO/Fluid/main/lua/fluid.lua"))()
+    Uso: loadstring(game:HttpGet("https://raw.githubusercontent.com/Griiem/Fluid/refs/heads/main/Fluid.luau"))()
     Controle: getgenv().Fluid.Config.ESP = false, getgenv().Fluid.SetFov(150), getgenv().Fluid.Stop()
 ]]
 
@@ -42,7 +42,10 @@ local function connect()
     end)
     if ok and s then
         socket = s
+        print("[Fluid] conectado ao overlay")
         socket.OnClose:Connect(function() socket = nil end)
+    else
+        warn("[Fluid] overlay nao encontrado, tentando de novo... (" .. tostring(s) .. ")")
     end
 end
 
