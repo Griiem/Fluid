@@ -1,14 +1,3 @@
---[[
-    Fluid - lado Lua
-    Coleta posicao dos jogadores + FOV e manda pro overlay externo (FluidOverlay.exe).
-    Nada e desenhado dentro do Roblox, entao o OBS nao ve nada.
-
-    Uso: loadstring(game:HttpGet("https://raw.githubusercontent.com/Griiem/Fluid/refs/heads/main/Fluid.luau"))()
-    Controle: getgenv().Fluid.Config.ESP = false, getgenv().Fluid.SetFov(150), getgenv().Fluid.Stop()
-    Config.SendRate: "auto" (padrao, acompanha os Hz da tela) ou um numero.
-    Config.Predict: 1 = previsao de movimento ligada, 0 = desligada.
-]]
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
@@ -17,107 +6,247 @@ local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
 
--- reexecutar = reiniciar limpo
-if env.Fluid and env.Fluid.Stop then pcall(env.Fluid.Stop) end
+if env.Fluid and env.Fluid.Stop then
+    pcall(env.Fluid.Stop)
+end
 
 local Fluid = {
     Config = {
         Host = "ws://127.0.0.1:8765",
         ESP = true,
-        Names = true,
-        Distance = true,
-        TeamCheck = false,
         MaxDistance = 1500,
-        FOV = true,
-        FOVRadius = 120,    -- em pixels, a partir do mouse
-        SendRate = "auto",  -- "auto" = Hz da tela (o overlay informa) | ou um numero fixo
-        Predict = 1,        -- 0 desliga a previsao de movimento no overlay
+        TeamCheck = false,
+        FOVRadius = 120,
+        Source = "Auto",
+        Folder = "Characters",
+        SendRate = "auto",
     },
-    Hz = 60,                -- atualizado pelo overlay
+    Hz = 60,
     Running = true,
 }
 env.Fluid = Fluid
 
+local ALLOWED = {
+    ESP = "boolean",
+    MaxDistance = "number",
+    TeamCheck = "boolean",
+    FOVRadius = "number",
+    Source = "string",
+    Folder = "string",
+}
+
 local socket
 local warned = false
 local nextSend = 0
+local folderCache = { path = nil, node = nil, stamp = 0 }
 
-local function connect()
-    local ok, s = pcall(function()
-        return WebSocket.connect(Fluid.Config.Host)
+local function onMessage(message)
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(message)
     end)
-    if ok and s then
-        socket = s
-        warned = false
-        print("[Fluid] conectado ao overlay")
-        socket.OnClose:Connect(function() socket = nil end)
-        -- o overlay informa os Hz do monitor onde o Roblox esta
-        socket.OnMessage:Connect(function(msg)
-            local good, d = pcall(function() return HttpService:JSONDecode(msg) end)
-            if good and type(d) == "table" and type(d.hz) == "number" and d.hz >= 30 then
-                Fluid.Hz = d.hz
+    if not ok or type(data) ~= "table" then
+        return
+    end
+    if type(data.hz) == "number" and data.hz >= 30 then
+        Fluid.Hz = data.hz
+    end
+    if type(data.cfg) == "table" then
+        for key, kind in pairs(ALLOWED) do
+            local value = data.cfg[key]
+            if type(value) == kind then
+                Fluid.Config[key] = value
             end
-        end)
-    else
-        if not warned then
-            warned = true
-            warn("[Fluid] overlay nao encontrado. Abra o FluidOverlay.exe e deixe aberto; reconecto sozinho. (" .. tostring(s) .. ")")
         end
     end
 end
 
--- reconecta sozinho se o overlay ainda nao estiver aberto
+local function connect()
+    local ok, result = pcall(function()
+        return WebSocket.connect(Fluid.Config.Host)
+    end)
+    if ok and result then
+        socket = result
+        warned = false
+        print("[Fluid] connected to the app")
+        socket.OnClose:Connect(function()
+            socket = nil
+        end)
+        socket.OnMessage:Connect(onMessage)
+    elseif not warned then
+        warned = true
+        warn("[Fluid] app not found. Open Fluid.exe and keep it running, it reconnects on its own. (" .. tostring(result) .. ")")
+    end
+end
+
 task.spawn(function()
     while Fluid.Running do
-        if not socket then connect() end
+        if not socket then
+            connect()
+        end
         task.wait(2)
     end
 end)
 
-local function round(n) return math.floor(n * 10 + 0.5) / 10 end
+local function round(value)
+    return math.floor(value * 10 + 0.5) / 10
+end
 
 local function interval()
-    local r = Fluid.Config.SendRate
-    if type(r) == "number" and r > 0 then return 1 / r end
-    return 1 / (Fluid.Hz * 1.1) -- um pouco acima dos Hz da tela, pra nao perder quadros
+    local rate = Fluid.Config.SendRate
+    if type(rate) == "number" and rate > 0 then
+        return 1 / rate
+    end
+    return 1 / (Fluid.Hz * 1.1)
+end
+
+local function resolveFolder(path)
+    local node = workspace
+    for part in string.gmatch(path, "[^%.]+") do
+        if part ~= "workspace" and part ~= "Workspace" then
+            node = node:FindFirstChild(part)
+            if not node then
+                return nil
+            end
+        end
+    end
+    return node
+end
+
+local function getFolder(path)
+    local now = os.clock()
+    if folderCache.path ~= path or now - folderCache.stamp > 1 or (folderCache.node and not folderCache.node.Parent) then
+        folderCache.path = path
+        folderCache.node = resolveFolder(path)
+        folderCache.stamp = now
+    end
+    return folderCache.node
+end
+
+local function isSelf(model, camera)
+    if model == lp.Character then
+        return true
+    end
+    local subject = camera.CameraSubject
+    if subject and (subject == model or subject:IsDescendantOf(model)) then
+        return true
+    end
+    if model.Name == lp.Name or model.Name == tostring(lp.UserId) then
+        return true
+    end
+    return false
+end
+
+local function labelFor(model, player)
+    if player then
+        return player.DisplayName
+    end
+    local id = tonumber(model.Name)
+    if id then
+        local found = Players:GetPlayerByUserId(id)
+        if found then
+            return found.DisplayName
+        end
+    end
+    local attribute = model:GetAttribute("DisplayName")
+    if attribute then
+        return tostring(attribute)
+    end
+    return model.Name
+end
+
+local function modelInfo(model)
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local health = 1
+    if humanoid then
+        if humanoid.Health <= 0 then
+            return nil
+        end
+        if humanoid.MaxHealth > 0 then
+            health = humanoid.Health / humanoid.MaxHealth
+        end
+    end
+    local ok, cframe, size = pcall(function()
+        return model:GetBoundingBox()
+    end)
+    if not ok then
+        return nil
+    end
+    return cframe.Position, size.Y, health
 end
 
 local function collect(now)
-    local cam = workspace.CurrentCamera
-    if not cam then return nil end
-    local vs = cam.ViewportSize
-    local cfg = Fluid.Config
-    local frame = { vw = vs.X, vh = vs.Y, t = now, pr = cfg.Predict, p = {} }
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return nil
+    end
+    local config = Fluid.Config
+    local viewport = camera.ViewportSize
+    local mouse = UIS:GetMouseLocation()
+    local frame = {
+        vw = viewport.X,
+        vh = viewport.Y,
+        t = now,
+        mx = round(mouse.X),
+        my = round(mouse.Y),
+        p = {},
+    }
+    if not config.ESP then
+        return frame
+    end
+    local cameraPosition = camera.CFrame.Position
+    local seen = {}
 
-    if cfg.FOV then
-        local m = UIS:GetMouseLocation() -- ja em coordenadas de viewport
-        frame.fov = { x = round(m.X), y = round(m.Y), r = cfg.FOVRadius }
+    local function consider(model, player)
+        if seen[model] then
+            return
+        end
+        seen[model] = true
+        if isSelf(model, camera) then
+            return
+        end
+        if config.TeamCheck and player and player.Team ~= nil and player.Team == lp.Team then
+            return
+        end
+        local position, height, health = modelInfo(model)
+        if not position then
+            return
+        end
+        local distance = (cameraPosition - position).Magnitude
+        if distance > config.MaxDistance then
+            return
+        end
+        local half = Vector3.new(0, height / 2, 0)
+        local top, onScreen = camera:WorldToViewportPoint(position + half)
+        local bottom = camera:WorldToViewportPoint(position - half)
+        if not onScreen or top.Z <= 0 then
+            return
+        end
+        local boxHeight = math.abs(bottom.Y - top.Y)
+        frame.p[#frame.p + 1] = {
+            i = player and ("u" .. player.UserId) or ("m" .. model.Name),
+            n = labelFor(model, player),
+            x = round(top.X),
+            y = round(top.Y),
+            w = round(boxHeight / 2),
+            h = round(boxHeight),
+            d = math.floor(distance),
+            hp = math.floor(health * 100 + 0.5) / 100,
+        }
     end
 
-    if cfg.ESP then
-        local myChar = lp.Character
-        local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= lp and not (cfg.TeamCheck and plr.Team == lp.Team) then
-                local char = plr.Character
-                local root = char and char:FindFirstChild("HumanoidRootPart")
-                local hum = char and char:FindFirstChildOfClass("Humanoid")
-                if root and hum and hum.Health > 0 then
-                    local dist = myRoot and (myRoot.Position - root.Position).Magnitude or 0
-                    if dist <= cfg.MaxDistance then
-                        local top, onTop = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 3, 0))
-                        local bot = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.5, 0))
-                        if onTop and top.Z > 0 then
-                            local h = math.abs(bot.Y - top.Y)
-                            frame.p[#frame.p + 1] = {
-                                i = plr.UserId,
-                                n = cfg.Names and plr.DisplayName or "",
-                                x = round(top.X), y = round(top.Y),
-                                w = round(h / 2), h = round(h),
-                                d = cfg.Distance and math.floor(dist) or -1,
-                            }
-                        end
-                    end
+    if config.Source ~= "Folder" then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= lp and player.Character then
+                consider(player.Character, player)
+            end
+        end
+    end
+    if config.Source ~= "Players" then
+        local folder = getFolder(config.Folder)
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                if child:IsA("Model") then
+                    consider(child, nil)
                 end
             end
         end
@@ -125,26 +254,41 @@ local function collect(now)
     return frame
 end
 
--- prioridade "Last": roda DEPOIS da camera atualizar, entao a projecao bate com o quadro que sera mostrado
-pcall(function() RunService:UnbindFromRenderStep("FluidSend") end)
+pcall(function()
+    RunService:UnbindFromRenderStep("FluidSend")
+end)
 RunService:BindToRenderStep("FluidSend", Enum.RenderPriority.Last.Value, function()
-    if not socket then return end
+    if not socket then
+        return
+    end
     local now = os.clock()
-    if now < nextSend then return end
+    if now < nextSend then
+        return
+    end
     local step = interval()
-    nextSend = math.max(nextSend + step, now - step) -- mantem o ritmo medio sem acumular atraso
+    nextSend = math.max(nextSend + step, now - step)
     local frame = collect(now)
     if frame then
-        pcall(function() socket:Send(HttpService:JSONEncode(frame)) end)
+        pcall(function()
+            socket:Send(HttpService:JSONEncode(frame))
+        end)
     end
 end)
 
-function Fluid.SetFov(r) Fluid.Config.FOVRadius = r end
+function Fluid.SetFov(radius)
+    Fluid.Config.FOVRadius = radius
+end
 
 function Fluid.Stop()
     Fluid.Running = false
-    pcall(function() RunService:UnbindFromRenderStep("FluidSend") end)
-    if socket then pcall(function() socket:Close() end) end
+    pcall(function()
+        RunService:UnbindFromRenderStep("FluidSend")
+    end)
+    if socket then
+        pcall(function()
+            socket:Close()
+        end)
+    end
     env.Fluid = nil
 end
 

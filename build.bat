@@ -1,7 +1,6 @@
 @echo off
-REM Gera dist\FluidOverlay.exe (nao precisa de Python na maquina de quem for usar)
 python -m pip install -r requirements.txt pyinstaller
-python -m PyInstaller --onefile --name FluidOverlay overlay\overlay.py
+python -m PyInstaller --noconfirm --onefile --windowed --name Fluid --icon assets\icon.ico --add-data "assets;assets" --paths app app\main.py
 echo.
-echo Pronto: dist\FluidOverlay.exe
+echo Done: dist\Fluid.exe
 pause
