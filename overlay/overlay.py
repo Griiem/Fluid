@@ -59,7 +59,11 @@ lock = threading.Lock()
 
 # ---------- servidor WebSocket (recebe do Lua) ----------
 async def handler(ws):
-    print("[Fluid] Lua CONECTADO")
+    try:
+        origin = ws.request.headers.get("Origin")
+    except Exception:
+        origin = "?"
+    print(f"[Fluid] Lua CONECTADO (origin={origin})")
     try:
         async for msg in ws:
             try:
@@ -80,7 +84,7 @@ def run_server():
         import websockets
 
         async def main():
-            async with websockets.serve(handler, HOST, PORT, origins=[None]):
+            async with websockets.serve(handler, HOST, PORT):
                 print(f"[Fluid] SERVIDOR NO AR em ws://{HOST}:{PORT}")
                 await asyncio.Future()
 
