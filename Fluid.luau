@@ -17,8 +17,8 @@ local Fluid = {
         MaxDistance = 1500,
         TeamCheck = false,
         FOVRadius = 120,
-        Source = "Auto",
-        Folder = "Characters",
+        Players = true,
+        Others = true,
         SendRate = "auto",
     },
     Hz = 60,
@@ -31,14 +31,19 @@ local ALLOWED = {
     MaxDistance = "number",
     TeamCheck = "boolean",
     FOVRadius = "number",
-    Source = "string",
-    Folder = "string",
+    Players = "boolean",
+    Others = "boolean",
 }
+
+local CONTAINER_WORDS = { "char", "player", "entit", "fighter", "avatar" }
 
 local socket
 local warned = false
 local nextSend = 0
-local folderCache = { path = nil, node = nil, stamp = 0 }
+local registry = {}
+local connections = {}
+local lastCharacter
+local lastMe = 0
 
 local function onMessage(message)
     local ok, data = pcall(function()
@@ -67,6 +72,7 @@ local function connect()
     if ok and result then
         socket = result
         warned = false
+        lastCharacter = nil
         print("[Fluid] connected to the app")
         socket.OnClose:Connect(function()
             socket = nil
@@ -99,28 +105,50 @@ local function interval()
     return 1 / (Fluid.Hz * 1.1)
 end
 
-local function resolveFolder(path)
-    local node = workspace
-    for part in string.gmatch(path, "[^%.]+") do
-        if part ~= "workspace" and part ~= "Workspace" then
-            node = node:FindFirstChild(part)
-            if not node then
-                return nil
-            end
+local function isContainer(instance)
+    if not instance or instance == workspace then
+        return false
+    end
+    local name = string.lower(instance.Name)
+    for _, word in ipairs(CONTAINER_WORDS) do
+        if string.find(name, word, 1, true) then
+            return instance:IsA("Folder") or instance:IsA("Model")
         end
     end
-    return node
+    return false
 end
 
-local function getFolder(path)
-    local now = os.clock()
-    if folderCache.path ~= path or now - folderCache.stamp > 1 or (folderCache.node and not folderCache.node.Parent) then
-        folderCache.path = path
-        folderCache.node = resolveFolder(path)
-        folderCache.stamp = now
+local function register(model)
+    if model and model ~= workspace and model:IsA("Model") then
+        registry[model] = true
     end
-    return folderCache.node
 end
+
+local function inspect(instance)
+    if instance:IsA("Humanoid") then
+        register(instance.Parent)
+    elseif instance.Name == "HumanoidRootPart" then
+        register(instance.Parent)
+    elseif instance:IsA("Model") and isContainer(instance.Parent) and not instance:FindFirstChildOfClass("Folder") then
+        register(instance)
+    end
+end
+
+task.spawn(function()
+    local count = 0
+    for _, instance in ipairs(workspace:GetDescendants()) do
+        if not Fluid.Running then
+            return
+        end
+        inspect(instance)
+        count = count + 1
+        if count % 3000 == 0 then
+            task.wait()
+        end
+    end
+end)
+
+connections[#connections + 1] = workspace.DescendantAdded:Connect(inspect)
 
 local function isSelf(model, camera)
     if model == lp.Character then
@@ -234,24 +262,129 @@ local function collect(now)
         }
     end
 
-    if config.Source ~= "Folder" then
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player ~= lp and player.Character then
+    local owned = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player.Character then
+            owned[player.Character] = true
+            if config.Players and player ~= lp then
                 consider(player.Character, player)
             end
         end
     end
-    if config.Source ~= "Players" then
-        local folder = getFolder(config.Folder)
-        if folder then
-            for _, child in ipairs(folder:GetChildren()) do
-                if child:IsA("Model") then
-                    consider(child, nil)
-                end
+    if config.Others then
+        for model in pairs(registry) do
+            if not model:IsDescendantOf(workspace) then
+                registry[model] = nil
+            elseif not owned[model] then
+                consider(model, nil)
             end
         end
     end
     return frame
+end
+
+local function hull(points)
+    table.sort(points, function(a, b)
+        if a[1] == b[1] then
+            return a[2] < b[2]
+        end
+        return a[1] < b[1]
+    end)
+    local function cross(o, a, b)
+        return (a[1] - o[1]) * (b[2] - o[2]) - (a[2] - o[2]) * (b[1] - o[1])
+    end
+    local lower = {}
+    for _, point in ipairs(points) do
+        while #lower >= 2 and cross(lower[#lower - 1], lower[#lower], point) <= 0 do
+            table.remove(lower)
+        end
+        lower[#lower + 1] = point
+    end
+    local upper = {}
+    for i = #points, 1, -1 do
+        local point = points[i]
+        while #upper >= 2 and cross(upper[#upper - 1], upper[#upper], point) <= 0 do
+            table.remove(upper)
+        end
+        upper[#upper + 1] = point
+    end
+    table.remove(lower)
+    table.remove(upper)
+    for _, point in ipairs(upper) do
+        lower[#lower + 1] = point
+    end
+    return lower
+end
+
+local function hex(color)
+    return string.format("#%02x%02x%02x", math.floor(color.R * 255 + 0.5), math.floor(color.G * 255 + 0.5), math.floor(color.B * 255 + 0.5))
+end
+
+local function snapshot(character)
+    local root = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+    if not root then
+        return nil
+    end
+    local origin = root.CFrame
+    local parts = {}
+    for _, part in ipairs(character:GetDescendants()) do
+        if #parts >= 70 then
+            break
+        end
+        if part:IsA("BasePart") and part.Transparency < 0.95 and part.Name ~= "HumanoidRootPart" then
+            local corners = {}
+            for _, sx in ipairs({ -1, 1 }) do
+                for _, sy in ipairs({ -1, 1 }) do
+                    for _, sz in ipairs({ -1, 1 }) do
+                        local local_ = origin:ToObjectSpace(part.CFrame * CFrame.new(sx * part.Size.X / 2, sy * part.Size.Y / 2, sz * part.Size.Z / 2))
+                        corners[#corners + 1] = { -local_.Position.X, local_.Position.Y }
+                    end
+                end
+            end
+            local shape = hull(corners)
+            local flat = {}
+            for _, point in ipairs(shape) do
+                flat[#flat + 1] = math.floor(point[1] * 100 + 0.5) / 100
+                flat[#flat + 1] = math.floor(point[2] * 100 + 0.5) / 100
+            end
+            local kind = "box"
+            local ok, isBall = pcall(function()
+                return part:IsA("Part") and part.Shape == Enum.PartType.Ball
+            end)
+            if ok and isBall then
+                kind = "ball"
+            elseif part:IsA("MeshPart") then
+                kind = "mesh"
+            end
+            parts[#parts + 1] = {
+                n = part.Name,
+                k = kind,
+                c = hex(part.Color),
+                z = math.floor(origin:ToObjectSpace(part.CFrame).Position.Z * 100 + 0.5) / 100,
+                p = flat,
+            }
+        end
+    end
+    return parts
+end
+
+local function sendMe(now)
+    local character = lp.Character
+    if not socket or not character then
+        return
+    end
+    if character == lastCharacter and now - lastMe < 4 then
+        return
+    end
+    local ok, parts = pcall(snapshot, character)
+    if not ok or not parts then
+        return
+    end
+    lastCharacter = character
+    lastMe = now
+    pcall(function()
+        socket:Send(HttpService:JSONEncode({ me = { id = lp.UserId, name = lp.DisplayName, parts = parts } }))
+    end)
 end
 
 pcall(function()
@@ -273,6 +406,7 @@ RunService:BindToRenderStep("FluidSend", Enum.RenderPriority.Last.Value, functio
             socket:Send(HttpService:JSONEncode(frame))
         end)
     end
+    sendMe(now)
 end)
 
 function Fluid.SetFov(radius)
@@ -284,6 +418,11 @@ function Fluid.Stop()
     pcall(function()
         RunService:UnbindFromRenderStep("FluidSend")
     end)
+    for _, connection in ipairs(connections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
     if socket then
         pcall(function()
             socket:Close()
